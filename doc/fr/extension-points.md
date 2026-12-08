@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=8cd945f2fcc9346f99712f59cc786cc3182966bb554af4549de0fa72ab76e4c7 -->
+<!-- phil-dev source-sha256=380b23800cb388b7021a0842e9b9f24c490f82e3ef60a27b4f6eac59b96b5afb -->
 # Points d'extension
 
 La bibliothèque en est à ses versions `0.x` : les ports, les objets-valeurs et les exceptions peuvent changer dans une
@@ -10,6 +10,7 @@ version mineure, ce que dit le journal des changements. Ils sont destinés à ê
 |---|---|---|
 | `Contract\ImportTarget` | l'application ou le bundle qui possède les enregistrements | écrit les lots d'un type, répond aux recherches |
 | `Contract\KeyLookup` | les mêmes, à travers `ImportTarget` | dit quelles clés naturelles d'un type existent |
+| `Contract\CurrentValues` | les mêmes, au besoin | donne les valeurs des enregistrements que le fichier met à jour, pour montrer leurs changements |
 | `Contract\RowSource` | `CsvRowSource`, ou un adaptateur | donne l'en-tête et les lignes d'un fichier, avec leurs lignes physiques |
 | `Contract\RowRule` | `DateOrder`, ou l'application | vérifie ensemble les cellules d'une ligne |
 
@@ -69,6 +70,24 @@ final readonly class UnitTarget implements ImportTarget
 }
 ```
 
+Une cible qui implémente aussi `CurrentValues` permet à l'essai à blanc de montrer les champs que change chaque mise
+à jour. `current()` reçoit des clés de son propre type, celles des enregistrements que le fichier met à jour, et
+retourne leurs valeurs par le texte de la clé, puis par colonne ; une colonne qu'elle omet n'est pas comparée, un
+enregistrement qu'elle omet ne montre aucun changement.
+
+```php
+public function current(string $type, array $keys): array
+{
+    $values = [];
+
+    foreach ($this->units->byCodes(array_map(static fn (NaturalKey $key): string => $key->parts[0], $keys)) as $unit) {
+        $values[new NaturalKey([$unit->code])->toString()] = ['name' => $unit->name, 'parent_code' => $unit->parentCode];
+    }
+
+    return $values;
+}
+```
+
 Une cible écrit un lot dans une seule transaction quand elle le peut. L'importeur l'appelle depuis la requête ou le
 *worker* qui confirme l'importation ; une longue importation est confiée à un *worker* par l'application, avec
 l'identifiant du fichier stocké et celui de l'empreinte confirmée, jamais avec les lignes.
@@ -84,7 +103,8 @@ Ces cibles appartiennent aux bundles qui possèdent les enregistrements, et s'é
   `organisational-unit` ; `write()` crée et déplace les unités, un parent toujours écrit dans un lot antérieur à celui
   de ses enfants ; le `unit_code` d'une personne reçoit sa réponse des mêmes clés.
 
-L'importation des questions d'une évaluation est un format ultérieur, avec son propre profil et sa propre cible.
+- **Questions** — les questions d'une évaluation et d'un sondage : leurs profils et leurs cibles sont écrits dans les
+  paquets qui les possèdent, comme le dit [Fichiers de questions](question-files.md).
 
 ## Sources
 
@@ -104,5 +124,5 @@ retourne ses `CellError` ; `name()`, `toArray()` et `fromArray()` la sérialisen
 - `Column` : type, obligatoire, en-tête, alias, longueur, choix, référence.
 - `ImportProfile` : type, colonnes, clé naturelle, règles, correspondance.
 - `CsvDialect` : délimiteur, guillemet, encodage, marque d'ordre des octets, protection des formules.
-- `SourceLimits` : octets, lignes, cellules par ligne.
+- `SourceLimits` : octets, lignes, cellules par ligne, cellules du fichier.
 - `Importer` : la taille d'un lot.

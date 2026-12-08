@@ -14,8 +14,10 @@ cells over several lines — and keeps the **physical line** of every row, the l
 guessed from the headers, in English or French, with or without accents, and completed by what the person who imports
 adjusts. **`ImportPlanner`** then makes the **dry run**: row by row, create, update or refuse, with the reason of each
 refused cell, the duplicates of a key refused, and the references resolved to a record already known or to a row of
-the same file, even further down — a tree of units is written parents first, whatever the order of the file. Nothing
-is written before the person has seen that preview.
+the same file, even further down — a tree of units is written parents first, whatever the order of the file. The
+preview also shows the columns a supplier added, with their first values, the headers it dropped, and, when the target
+gives the values of its records, the fields each update changes. Nothing is written before the person has seen that
+preview.
 
 **`Importer`** writes the plan through an **`ImportTarget`**, the port the application or the bundle that owns the
 records implements: the library never writes to a database. Batches never hold a row and the row it refers to, a row
@@ -24,7 +26,8 @@ fingerprint is the same. **`RejectedRowsFile`** gives back the refused rows as a
 errors, to correct and import again; **`TemplateFile`** gives the header-only template of a type.
 
 `LmsProfiles` ships the three CSV files of a learning platform: the people, their enrolments in courses, and the tree
-of the organisational units.
+of the organisational units. The questions of quizzes and surveys follow the shared conventions of the question
+files, with the profiles of the packages that own them.
 
 ## Status
 
@@ -37,7 +40,8 @@ of the organisational units.
 | `RejectedRowsFile`, `TemplateFile`, `CsvWriter`: the files to correct and the templates, formulas guarded | Implemented and tested |
 | `LmsProfiles`: people, enrolments, organisational units | Implemented and tested |
 | `DateOrder` and the `RowRule` port | Implemented and tested |
-| Reading XLSX and ODS, importing the questions of an assessment | Not written |
+| The conventions of the question files of quizzes and surveys, whose profiles their packages hold | Documented |
+| Reading XLSX and ODS, GIFT and QTI | Not written |
 
 ## Documentation
 
@@ -46,6 +50,7 @@ of the organisational units.
 | [Installation](doc/installation.md) | Requirements, installing, and a first import from start to end. |
 | [Profiles](doc/profiles.md) | Columns, types, checks, natural keys, references, rules, the mapping, serialising. |
 | [Formats](doc/formats.md) | The CSV read and written, and the three formats of a learning platform. |
+| [Question files](doc/question-files.md) | The CSV files of the questions of quizzes and surveys, and the conventions they share. |
 | [The dry run](doc/dry-run.md) | The plan, the preview, the reasons, writing it, and the files of rejected rows. |
 | [Extension points](doc/extension-points.md) | The target, the lookup, the sources and the rules an application implements. |
 | [Testing](doc/testing.md) | The tests, the fuzz target and the benchmark. |
@@ -76,7 +81,7 @@ $profileJson = $profile->withMapping($plan->mapping)->toJson(); // replayed on t
 
 ## Requirements
 
-PHP 8.5 or later, with `ext-filter` and `ext-mbstring`.
+PHP 8.5 or later, with `ext-mbstring`; `phil/email-address` 0.1.
 
 ## Contributing
 
