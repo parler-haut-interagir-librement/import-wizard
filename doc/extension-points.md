@@ -90,6 +90,81 @@ A target writes a batch in one transaction when it can. The importer calls it fr
 confirms the import; a long import is handed to a worker by the application, with the identifier of the stored file
 and of the confirmed fingerprint, never the rows.
 
+## An import in a worker
+
+The application hands a long import to Messenger in one message, with the identifier of the stored file and the
+confirmed fingerprint. Its handler plans the file again and passes that fingerprint to `Importer::commit()`, which
+refuses a plan that changed since the preview.
+
+A target that queues a message for each record it writes — the welcome email of each person created, for instance —
+dispatches those of a batch together through Messenger's `BatchDispatcher`, rather than one `dispatch()` per record:
+the transports that send several messages at once, Doctrine, Redis, AMQP and Amazon SQS, then make one request per
+batch. On Doctrine and SQLite, 2,500 messages take about 50 ms by batches against about 1 s one by one
+(`QueueingBench` of `phil/newsletter-bundle`).
+
+```php
+use Symfony\Component\Messenger\BatchDispatcher;
+
+public function write(Batch $batch): array
+{
+    [$created, $errors] = $this->people->write($batch->rows);
+    new BatchDispatcher($this->bus)->dispatch(array_map(static fn (string $id): WelcomePerson => new WelcomePerson($id), $created));
+
+    return $errors;
+}
+```
+
+For the workers:
+
+- Give the imports a transport of their own, apart from the short messages a person waits for: an import of 20,000
+  rows holds its worker for minutes.
+- To run more imports at once, run several workers on that transport rather than `messenger:consume --concurrency`.
+  In Symfony 8.2.0, the parent process of `--concurrency` waits for a busy child at each of its flushes, so a handler
+  longer than about 15 seconds freezes it until the handler ends (symfony/symfony#68459); and the messages of a handler
+  that works by batches all go to one child, which gains nothing.
+- Set `--time-limit` longer than the slowest import: a worker checks it between messages, never during one.
+
+```sh
+php bin/console messenger:consume import --time-limit=3600
+```
+
+### An import handled twice
+
+Messenger delivers a message at least once. A worker stopped during an import never acknowledges its message, which
+goes to another worker: on Doctrine and Redis once `redeliver_timeout` has passed, at once on RabbitMQ. An import longer
+than `redeliver_timeout` is even handed to a second worker while the first still writes it. `Importer::commit()` checks
+the plan, not whether it was already written, so the handler of the import message guards it:
+
+- set the `redeliver_timeout` of the imports' transport above the longest import;
+- take a lock of `symfony/lock` named after the import, without waiting, so that a duplicate running at the same time
+  writes nothing, with a lifetime above the longest import;
+- mark the import done once committed, and check the mark first, so that a message delivered again afterwards writes
+  nothing either; a target that writes each record under an identifier drawn from the row stands the rest.
+
+```php
+use Symfony\Component\Lock\LockFactory;
+
+public function __invoke(RunImport $message): void
+{
+    $lock = $this->locks->createLock('import.'.$message->importId, 3600.0);
+
+    if (!$lock->acquire()) {
+        return; // another worker runs this import
+    }
+
+    try {
+        if ($this->imports->isDone($message->importId)) {
+            return;
+        }
+
+        $result = $this->importer->commit($this->plans->of($message->importId), $this->target, $message->fingerprint);
+        $this->imports->done($message->importId, $result);
+    } finally {
+        $lock->release();
+    }
+}
+```
+
 ## Targets to write
 
 These targets belong to the bundles that own the records, and are written there:
@@ -106,9 +181,11 @@ These targets belong to the bundles that own the records, and are written there:
 
 ## Sources
 
-`CsvRowSource` reads CSV. An adapter reads any other format — a sheet of a workbook, rows from an API — by
-implementing `RowSource`: `headers()` returns the trimmed header cells, `rows()` the `SourceRow`s after it, each with
-the physical line the person will look for, blank rows included, in order. The planner reads the rows once.
+`CsvRowSource` reads CSV, `SpreadsheetRowSource` a sheet of an XLSX or ODS workbook; `StackedRowSource` reads several
+sources as one and `PivotedRowSource` a source with a column per group and field. An adapter reads any other format —
+rows from an API — by implementing `RowSource`: `headers()` returns the trimmed header cells, `rows()` the `SourceRow`s
+after it, each with the physical line the person will look for, blank rows included, in order. The planner reads the
+rows once.
 
 ## Rules
 
@@ -118,8 +195,8 @@ its `CellError`s; `name()`, `toArray()` and `fromArray()` serialise it with the 
 
 ## Options
 
-- `Column`: type, required, header, aliases, length, choices, reference.
-- `ImportProfile`: type, columns, natural key, rules, mapping.
+- `Column`: type, required, header, aliases, length, choices, reference, unknown marks.
+- `ImportProfile`: type, columns, natural key, rules, mapping, pivot, total.
 - `CsvDialect`: delimiter, quote, encoding, byte order mark, formula guard.
 - `SourceLimits`: bytes, rows, cells a row, cells of the file.
 - `Importer`: the size of a batch.

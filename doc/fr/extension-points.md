@@ -1,4 +1,4 @@
-<!-- phil-dev source-sha256=380b23800cb388b7021a0842e9b9f24c490f82e3ef60a27b4f6eac59b96b5afb -->
+<!-- phil-dev source-sha256=567f00c4c6cbfd75009bc2f31843702507dad3c4852a566dff1621a311c0dd2e -->
 # Points d'extension
 
 La bibliothèque en est à ses versions `0.x` : les ports, les objets-valeurs et les exceptions peuvent changer dans une
@@ -92,6 +92,85 @@ Une cible écrit un lot dans une seule transaction quand elle le peut. L'importe
 *worker* qui confirme l'importation ; une longue importation est confiée à un *worker* par l'application, avec
 l'identifiant du fichier stocké et celui de l'empreinte confirmée, jamais avec les lignes.
 
+## Une importation dans un *worker*
+
+L'application confie une longue importation à Messenger en un seul message, avec l'identifiant du fichier stocké et
+l'empreinte confirmée. Son *handler* planifie le fichier de nouveau et passe cette empreinte à `Importer::commit()`, qui
+refuse un plan qui a changé depuis l'aperçu.
+
+Une cible qui met un message en file pour chaque enregistrement qu'elle écrit — le courriel de bienvenue de chaque
+personne créée, par exemple — distribue ceux d'un lot ensemble par le `BatchDispatcher` de Messenger, plutôt qu'un
+`dispatch()` par enregistrement : les transports qui envoient plusieurs messages à la fois, Doctrine, Redis, AMQP et
+Amazon SQS, font alors une requête par lot. Sur Doctrine et SQLite, 2 500 messages prennent environ 50 ms par lots
+contre environ 1 s un à un (`QueueingBench` de `phil/newsletter-bundle`).
+
+```php
+use Symfony\Component\Messenger\BatchDispatcher;
+
+public function write(Batch $batch): array
+{
+    [$created, $errors] = $this->people->write($batch->rows);
+    new BatchDispatcher($this->bus)->dispatch(array_map(static fn (string $id): WelcomePerson => new WelcomePerson($id), $created));
+
+    return $errors;
+}
+```
+
+Pour les *workers* :
+
+- Donnez aux importations un transport à elles, à part des messages courts qu'une personne attend : une importation de
+  20 000 lignes occupe son *worker* pendant des minutes.
+- Pour mener plus d'importations à la fois, lancez plusieurs *workers* sur ce transport plutôt que
+  `messenger:consume --concurrency`. Dans Symfony 8.2.0, le processus parent de `--concurrency` attend un enfant occupé
+  à chacun de ses vidages, de sorte qu'un *handler* de plus de 15 secondes environ le gèle jusqu'à sa fin
+  (symfony/symfony#68459) ; et les messages d'un *handler* qui travaille par lots vont tous au même enfant, qui n'y
+  gagne rien.
+- Fixez `--time-limit` plus long que l'importation la plus lente : un *worker* le vérifie entre les messages, jamais
+  pendant l'un d'eux.
+
+```sh
+php bin/console messenger:consume import --time-limit=3600
+```
+
+### Une importation traitée deux fois
+
+Messenger livre un message au moins une fois. Un *worker* arrêté pendant une importation n'acquitte jamais son message,
+qui passe à un autre *worker* : sur Doctrine et Redis une fois `redeliver_timeout` écoulé, tout de suite sur RabbitMQ.
+Une importation plus longue que `redeliver_timeout` est même confiée à un second *worker* pendant que le premier
+l'écrit encore. `Importer::commit()` vérifie le plan, pas s'il a déjà été écrit : le *handler* du message d'importation
+s'en garde donc :
+
+- fixez le `redeliver_timeout` du transport des importations au-dessus de la plus longue importation ;
+- prenez un verrou de `symfony/lock` nommé d'après l'importation, sans attente, pour qu'un doublon qui tourne en même
+  temps n'écrive rien, avec une durée de vie au-dessus de la plus longue importation ;
+- marquez l'importation faite une fois confirmée, et vérifiez la marque d'abord, pour qu'un message livré de nouveau
+  plus tard n'écrive rien non plus ; une cible qui écrit chaque enregistrement sous un identifiant tiré de la ligne
+  supporte le reste.
+
+```php
+use Symfony\Component\Lock\LockFactory;
+
+public function __invoke(RunImport $message): void
+{
+    $lock = $this->locks->createLock('import.'.$message->importId, 3600.0);
+
+    if (!$lock->acquire()) {
+        return; // another worker runs this import
+    }
+
+    try {
+        if ($this->imports->isDone($message->importId)) {
+            return;
+        }
+
+        $result = $this->importer->commit($this->plans->of($message->importId), $this->target, $message->fingerprint);
+        $this->imports->done($message->importId, $result);
+    } finally {
+        $lock->release();
+    }
+}
+```
+
 ## Les cibles à écrire
 
 Ces cibles appartiennent aux bundles qui possèdent les enregistrements, et s'écrivent là :
@@ -108,10 +187,11 @@ Ces cibles appartiennent aux bundles qui possèdent les enregistrements, et s'é
 
 ## Sources
 
-`CsvRowSource` lit le CSV. Un adaptateur lit tout autre format — une feuille d'un classeur, des lignes venues d'une
-API — en implémentant `RowSource` : `headers()` retourne les cellules d'en-tête sans espaces de bordure, `rows()` les
-`SourceRow` qui suivent, chacune avec la ligne physique que la personne cherchera, lignes vides comprises, dans
-l'ordre. Le planificateur lit les lignes une seule fois.
+`CsvRowSource` lit le CSV, `SpreadsheetRowSource` une feuille d'un classeur XLSX ou ODS ; `StackedRowSource` lit
+plusieurs sources comme une seule et `PivotedRowSource` une source d'une colonne par groupe et par champ. Un adaptateur
+lit tout autre format — des lignes venues d'une API — en implémentant `RowSource` : `headers()` retourne les cellules
+d'en-tête sans espaces de bordure, `rows()` les `SourceRow` qui suivent, chacune avec la ligne physique que la
+personne cherchera, lignes vides comprises, dans l'ordre. Le planificateur lit les lignes une seule fois.
 
 ## Règles
 
@@ -121,8 +201,8 @@ retourne ses `CellError` ; `name()`, `toArray()` et `fromArray()` la sérialisen
 
 ## Options
 
-- `Column` : type, obligatoire, en-tête, alias, longueur, choix, référence.
-- `ImportProfile` : type, colonnes, clé naturelle, règles, correspondance.
+- `Column` : type, obligatoire, en-tête, alias, longueur, choix, référence, marques d'inconnu.
+- `ImportProfile` : type, colonnes, clé naturelle, règles, correspondance, pivot, total.
 - `CsvDialect` : délimiteur, guillemet, encodage, marque d'ordre des octets, protection des formules.
 - `SourceLimits` : octets, lignes, cellules par ligne, cellules du fichier.
 - `Importer` : la taille d'un lot.
